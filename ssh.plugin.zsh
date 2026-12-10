@@ -1,27 +1,75 @@
 #!/usr/bin/env zsh
+# Standarized $0 handling, following:
+# https://zdharma-continuum.github.io/Zsh-100-Commits-Club/Zsh-Plugin-Standard.html
+0="${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}"
+0="${${(M)0:#/*}:-$PWD/$0}"
 
-ZSH_CACHE_DIR="${ZSH_CACHE_DIR:-${TMPDIR:-/tmp}/zsh-${UID:-user}}"
-CACHE_FILE="${ZSH_CACHE_DIR}/ssh-hosts.zsh"
+() {
+  local dir=${ZSH_TMP_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/zsh-$UID}
+  [[ -d $dir ]] || command mkdir -m 700 -p -- "$dir"
 
-hosts=()
-if [[ -f ~/.ssh/config ]]; then
-  if [[ "$CACHE_FILE" -nt "$HOME/.ssh/config" ]]; then
-    source "$CACHE_FILE"
-  else
-    mkdir -p "${CACHE_FILE:h}"
-    # Parse Host entries, ignoring wildcards and Ignore entries, support case-insensitive and indented Host
-    hosts=( $(awk '/^[ \t]*[Hh][Oo][Ss][Tt] / {
-      for (i=2; i<=NF; i++) {
-        if ($i !~ /[*?]/ && $i !~ /[Ii]gnore/) print $i
-      }
-    }' ~/.ssh/config | sort -u) )
+  local cache="$dir/ssh-hosts.zsh"
+  local -a hosts watched
+  local f stale=1
 
-    typeset -p hosts >! "$CACHE_FILE" 2> /dev/null
-    zcompile "$CACHE_FILE"
+  # The cache records every file and directory the host list was built from.
+  if [[ -O $dir && ! -L $dir && -f $cache ]]; then
+    source "$cache"
+    stale=0
+    for f in $watched; do
+      [[ $cache -nt $f ]] || { stale=1; break }
+    done
+    (( stale )) && hosts=() watched=()
   fi
-fi
 
-zstyle ':completion:*:hosts' hosts $hosts
+  if (( stale )); then
+    local -a queue=( ~/.ssh/config ) seen
+    local kind arg
+    while (( $#queue )); do
+      f=$queue[1]
+      queue=( ${queue[2,-1]} )
+      (( $seen[(Ie)$f] )) && continue
+      seen+=( $f )
+      watched+=( $f )
+      [[ -f $f ]] || continue
+      # Include paths are relative to ~/.ssh and may contain globs
+      awk '
+        {
+          sub(/#.*/, "")
+          line = $0
+          sub(/^[ \t]+/, "", line)
+          if (!match(line, /^[A-Za-z]+/)) next
+          kw = tolower(substr(line, RSTART, RLENGTH))
+          rest = substr(line, RLENGTH + 1)
+          sub(/^[ \t]*=?[ \t]*/, "", rest)
+          n = split(rest, a, /[ \t]+/)
+          for (i = 1; i <= n; i++) {
+            if (a[i] == "") continue
+            if (kw == "host" && a[i] !~ /^!/ && a[i] !~ /[*?]/ && tolower(a[i]) != "ignore") print "H", a[i]
+            else if (kw == "include") print "I", a[i]
+          }
+        }' "$f" | while read -r kind arg; do
+        if [[ $kind == H ]]; then
+          hosts+=( $arg )
+        else
+          arg=${~arg}
+          [[ $arg == /* ]] || arg=~/.ssh/$arg
+          # A new file in an included directory must also invalidate the cache
+          [[ ${arg:h} == *[][*?]* ]] || watched+=( ${arg:h} )
+          queue+=( ${~arg}(N) )
+        fi
+      done
+    done
+    hosts=( ${(ou)hosts} )
+
+    if [[ -O $dir && ! -L $dir ]]; then
+      typeset -p hosts watched >| "$cache.$$" 2> /dev/null \
+        && command mv -f -- "$cache.$$" "$cache"
+    fi
+  fi
+
+  zstyle ':completion:*:hosts' hosts $hosts
+}
 
 zstyle ':completion:*:(ssh|scp|sshfs|mosh):*' sort false
 zstyle ':completion:*:(ssh|scp|sshfs|mosh):*' format ' %F{yellow}-- %d --%f'
